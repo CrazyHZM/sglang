@@ -1,7 +1,7 @@
 import itertools
 import unittest
 from array import array
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
@@ -9,6 +9,7 @@ from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmissio
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
@@ -180,6 +181,92 @@ class TestRankersAreReadOnly(_ServerArgsTestCase):
                     self.assertEqual(vars(req).keys(), snapshot.keys())
                     for key, value in vars(req).items():
                         self.assertIs(value, snapshot[key], f"{req.rid}.{key}")
+
+
+class TestSkipRadixCacheQuery(_ServerArgsTestCase):
+    def test_planner_performs_no_shared_cache_operations(self):
+        planner = _make_planner("lpm", bounded_lpm_enabled=False)
+        req = _make_req("private", "", list(range(64)))
+        req.skip_radix_cache_query = True
+        req.prefix_len = 7
+
+        fcfs = _make_planner("fcfs")
+        with (
+            patch.object(
+                fcfs.tree_cache, "supports_fast_match_prefix", return_value=True
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policies.planner.match_kv_cache"
+            ) as unranked_match,
+        ):
+            fcfs.calc_priority([req])
+        unranked_match.assert_not_called()
+
+        with (
+            patch(
+                "sglang.srt.managers.schedule_policies.planner.match_kv_cache"
+            ) as match,
+            patch.object(planner._in_batch_prefix_tree, "match_prefix") as dummy_match,
+            patch.object(planner._in_batch_prefix_tree, "insert") as dummy_insert,
+        ):
+            self.assertEqual(planner._compute_prefix_matches([req]), set())
+            planner._match_for_ranking(req)
+
+        match.assert_not_called()
+        dummy_match.assert_not_called()
+        dummy_insert.assert_not_called()
+        self.assertEqual(req.num_matched_prefix_tokens, req.prefix_len)
+
+        with (
+            patch.object(
+                planner.tree_cache, "supports_fast_match_prefix", return_value=False
+            ),
+            patch.object(
+                planner.tree_cache, "supports_prefix_sharing", return_value=True
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policies.planner.envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policies.planner.envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get",
+                return_value=1,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policies.planner.touch_waiting_prefix"
+            ) as touch,
+        ):
+            planner._touch_waiting_prefixes([req], [req])
+
+        touch.assert_not_called()
+
+    def test_chunk_continuation_keeps_owned_kv_and_writeback(self):
+        tree = RadixCache.create_simulated()
+        req = _make_req("chunked", "", list(range(64)))
+        req.skip_radix_cache_query = True
+
+        with patch.object(tree, "match_prefix", wraps=tree.match_prefix) as match:
+            req.init_next_round_input(tree)
+            owned_node = object()
+            req.last_node = owned_node
+            req.prefix_len = 24
+            req.kv.kv_committed_len = 24
+            req.init_next_round_input(tree)
+
+        match.assert_not_called()
+        self.assertIs(req.last_node, owned_node)
+        self.assertEqual(req.prefix_len, 24)
+
+        req.extend_end = 32
+        req.skip_radix_cache_insert = False
+        writeback = MagicMock()
+        checkpoint_kv_cache(req, writeback)
+        writeback.checkpoint.assert_called_once_with(req, up_to=32)
+
+        req.skip_radix_cache_insert = True
+        req.extend_end = 40
+        checkpoint_kv_cache(req, writeback)
+        writeback.checkpoint.assert_called_once()
 
 
 class TestSchedulePolicyMediaIdentity(CustomTestCase):

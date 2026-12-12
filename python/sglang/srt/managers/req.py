@@ -742,6 +742,7 @@ class Req(ReqDllmMixin):
             bootstrap_host == FAKE_BOOTSTRAP_HOST
             or positional_embed_overrides is not None
         )
+        self.skip_radix_cache_query = False
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
         self.discard_output_reason: Optional[FINISH_ABORT] = None
@@ -1179,6 +1180,8 @@ class Req(ReqDllmMixin):
         token_ids_to_match = self.full_untruncated_fill_ids
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
+        skip_shared_match = self.skip_radix_cache_query
+
         # Disable prefix caching when embed overrides are present: same token IDs
         # with different override vectors must not share cached KV values. A
         # request whose host load-back keeps being refused recomputes instead.
@@ -1189,7 +1192,21 @@ class Req(ReqDllmMixin):
             token_ids_to_match = array("q")
             key_limit = None
 
-        if tree_cache is not None:
+        if tree_cache is not None and skip_shared_match:
+            if self.kv.kv_committed_len == 0:
+                root = tree_cache.root_node_handle(self.extra_key)
+                self.prefix_len = 0
+                self.last_node = root
+                self.last_host_node = root
+                self.best_match_node = root
+                self.external_hit_end = None
+                self.swa_branching_seqlen = None
+                self.mamba_branching_seqlen = None
+            self.host_hit_length = 0
+            self.mamba_host_hit_length = 0
+            self.matched_window_host_hit_lengths = {}
+            self.num_matched_prefix_tokens = self.prefix_len
+        elif tree_cache is not None:
             if cow_mamba is None:
                 cow_mamba = tree_cache.supports_mamba()
             match_result = match_kv_cache(

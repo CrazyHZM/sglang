@@ -230,7 +230,8 @@ class SchedulePlanner:
             # snapshot sees num_matched_prefix_tokens.
             if self._matches_unranked_waiting():
                 for r in waiting_queue:
-                    match_kv_cache(r, self.tree_cache)
+                    if not r.skip_radix_cache_query:
+                        match_kv_cache(r, self.tree_cache)
             ranker.sort(
                 waiting_queue,
                 set(),
@@ -351,9 +352,11 @@ class SchedulePlanner:
             return
         # Bootstrap-queued requests run after the waiting queue, so touch them first.
         for r in reversed(list(bootstrap_queue)[:bootstrap_max]):
-            touch_waiting_prefix(r, self.tree_cache)
+            if not r.skip_radix_cache_query:
+                touch_waiting_prefix(r, self.tree_cache)
         for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
-            touch_waiting_prefix(r, self.tree_cache)
+            if not r.skip_radix_cache_query:
+                touch_waiting_prefix(r, self.tree_cache)
 
     def _active_ranker(self, waiting_queue: List[Req]) -> BaseRanker:
         if (
@@ -390,6 +393,9 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
+            if r.skip_radix_cache_query:
+                r.num_matched_prefix_tokens = r.prefix_len
+                continue
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
@@ -426,6 +432,9 @@ class SchedulePlanner:
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+        if r.skip_radix_cache_query:
+            r.num_matched_prefix_tokens = r.prefix_len
+            return
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
@@ -463,7 +472,7 @@ class SchedulePlanner:
             # Past the head window, a request is matched only when first seen
             # (new or retracted: last_node is None); its count may go stale.
             for r in waiting_queue:
-                if r.last_node is None:
+                if r.last_node is None and not r.skip_radix_cache_query:
                     self._match_for_ranking(r)
             rank(waiting_queue, set())
         window = waiting_queue[: plan.window]

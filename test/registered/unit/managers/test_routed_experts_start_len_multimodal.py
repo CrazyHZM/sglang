@@ -2,6 +2,7 @@
 
 import functools
 import unittest
+from array import array
 from unittest.mock import MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -53,11 +54,50 @@ def _request():
 
 
 class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
+    def test_query_bypass_skips_hicache_and_linker_ingress(self):
+        scheduler = _scheduler()
+        scheduler.pad_input_ids_func = None
+        recv = _request()
+        recv.skip_radix_cache_query = True
+        recv.return_routed_experts = False
+        req = MagicMock(
+            origin_input_ids=array("q", PROMPT),
+            origin_input_ids_unpadded=array("q", PROMPT),
+            return_sampling_mask=False,
+            is_prefill_only=False,
+            return_logprob=False,
+        )
+        scheduler._create_generation_req.return_value = req
+
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.BeamCoordinator.request_beam_width",
+                return_value=1,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.validate_input_length",
+                return_value=None,
+            ),
+            patch("sglang.srt.managers.scheduler.get_serving"),
+            patch("sglang.srt.managers.scheduler.get_exec") as get_exec,
+            patch("sglang.srt.managers.scheduler.get_device") as get_device,
+            patch("sglang.srt.managers.scheduler.get_parallel"),
+        ):
+            get_exec.return_value.kernel.sampling_backend = "flashinfer"
+            get_device.return_value.mlx_enable_sampling = False
+            Scheduler.handle_generate_request(scheduler, recv)
+
+        req.init_next_round_input.assert_called_once_with(
+            scheduler.tree_cache, cow_mamba=False
+        )
+        scheduler._bind_pp_arrival_prefetch.assert_not_called()
+        scheduler._bind_pp_linker_arrival.assert_not_called()
+
     def test_minus_one_counts_the_expanded_multimodal_tokens(self):
         scheduler = _scheduler()
         req = MagicMock(
-            origin_input_ids=list(PROMPT),
-            origin_input_ids_unpadded=list(PROMPT),
+            origin_input_ids=array("q", PROMPT),
+            origin_input_ids_unpadded=array("q", PROMPT),
             return_sampling_mask=False,
             is_prefill_only=False,
             return_logprob=False,
@@ -70,7 +110,7 @@ class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
             ),
             patch(
                 "sglang.srt.managers.scheduler.duplicate_pad_mm_input_ids",
-                return_value=list(EXPANDED),
+                return_value=array("q", EXPANDED),
             ),
             patch(
                 "sglang.srt.managers.scheduler.validate_input_length",
@@ -84,7 +124,7 @@ class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
             get_exec.return_value.kernel.sampling_backend = "flashinfer"
             get_device.return_value.mlx_enable_sampling = False
             Scheduler.handle_generate_request(scheduler, _request())
-        self.assertEqual(req.origin_input_ids, EXPANDED)
+        self.assertEqual(list(req.origin_input_ids), EXPANDED)
         self.assertEqual(req.routed_experts_start_len, len(EXPANDED) - 1)
 
 

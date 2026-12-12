@@ -56,7 +56,7 @@ from sglang.test.test_utils import CustomTestCase, enter_scope, published_topolo
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestDisaggregationPriorityQueueing(unittest.TestCase):
+class TestDisaggregationPriorityQueueing(CustomTestCase):
     def setUp(self):
         # The code under test reads its config from the bags.
         reset_context()
@@ -122,6 +122,31 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
         stats.set_forward_entry_time(t0 + 12.0)
 
         self.assertAlmostEqual(stats.get_queueing_time(), 0.1 + 2.0)
+
+    def test_enqueue_skips_external_cache_query_when_requested(self):
+        for skip_radix_cache_query in (True, False):
+            with self.subTest(skip_radix_cache_query=skip_radix_cache_query):
+                scheduler = self._new_scheduler(DisaggregationMode.NULL)
+                del scheduler._prefetch_kvcache
+                external_cache = MagicMock()
+                scheduler.enable_unified_cache_external_linker = True
+                scheduler._uses_pp_linker_boundary = MagicMock(return_value=False)
+                scheduler.tree_cache = SimpleNamespace(
+                    linker=SimpleNamespace(prefetch=external_cache)
+                )
+                scheduler.grammar_manager = SimpleNamespace(
+                    process_req_with_grammar=MagicMock(return_value=False)
+                )
+                req = self._new_req(priority=0)
+                req.skip_radix_cache_query = skip_radix_cache_query
+
+                scheduler._finish_generate_request(req)
+
+                self.assertEqual(list(scheduler.waiting_queue), [req])
+                if skip_radix_cache_query:
+                    external_cache.assert_not_called()
+                else:
+                    external_cache.assert_called_once_with(req)
 
     def test_priority_rejection_releases_early_prefetch(self):
         for mode in DisaggregationMode:

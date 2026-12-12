@@ -2429,6 +2429,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 kv_hints=obj.kv_hints,
                 extra_key=obj.extra_key,
                 cache_salt=obj.cache_salt,
+                skip_radix_cache_query=obj.skip_radix_cache_query,
                 routing_key=obj.routing_key,
                 token_type_ids=token_type_ids,
                 need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,

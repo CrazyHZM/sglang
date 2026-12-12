@@ -398,6 +398,8 @@ class GenerateReqInput:
     priority: Optional[int] = None
     # Extra cache key for caller-defined request classification.
     extra_key: Optional[Union[List[str], str]] = None
+    # Skip shared prefix-cache reads for this generation while preserving writes.
+    skip_radix_cache_query: Union[List[bool], bool] = False
 
     # Whether to disallow logging for this request (e.g. due to ZDR)
     no_logs: bool = False
@@ -697,6 +699,8 @@ class GenerateReqInput:
                 )
             if value == "":
                 setattr(self, field_name, None)
+        if type(self.skip_radix_cache_query) is not bool:
+            raise ValueError("skip_radix_cache_query should be a boolean.")
         if self.mm_routing_labels is not None:
             _check_mm_routing_labels(
                 self.mm_routing_labels,
@@ -738,6 +742,7 @@ class GenerateReqInput:
         self._normalize_custom_logit_processor(num)
         self._normalize_bidir_prefix_len(num)
         self._normalize_extra_key(num)
+        self._normalize_skip_radix_cache_query(num)
         self._normalize_cache_salt(num)
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
@@ -1050,6 +1055,21 @@ class GenerateReqInput:
         else:
             raise ValueError("extra_key should be a list or a string.")
 
+    def _normalize_skip_radix_cache_query(self, num):
+        value = self.skip_radix_cache_query
+        if type(value) is bool:
+            self.skip_radix_cache_query = [value] * num
+        elif isinstance(value, list):
+            if len(value) != self.batch_size:
+                raise ValueError(
+                    "The length of skip_radix_cache_query should be equal to the batch size."
+                )
+            if any(type(item) is not bool for item in value):
+                raise ValueError("Every skip_radix_cache_query should be a boolean.")
+            self.skip_radix_cache_query = value * self.parallel_sample_num
+        else:
+            raise ValueError("skip_radix_cache_query should be a boolean or a list.")
+
     def _normalize_cache_salt(self, num):
         """Normalize cache_salt for batch processing."""
         if self.cache_salt is None:
@@ -1232,6 +1252,11 @@ class GenerateReqInput:
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
+            skip_radix_cache_query=(
+                self.skip_radix_cache_query[i]
+                if isinstance(self.skip_radix_cache_query, list)
+                else self.skip_radix_cache_query
+            ),
             cache_salt=(self.cache_salt[i] if self.cache_salt is not None else None),
             kv_hints=(self.kv_hints[i] if self.kv_hints is not None else None),
             no_logs=self.no_logs,
@@ -1388,6 +1413,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal PP handoff: where the part of that boundary PP0 found in the
     # external store starts; None when the boundary lies on device.
     external_cache_store_start: Optional[int] = None
+    # Append-only wire field: skip shared cache reads while retaining writeback.
+    skip_radix_cache_query: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

@@ -28,7 +28,9 @@ from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def _handle_pd_request(mode, req):
+def _handle_pd_request(
+    mode, req, *, skip_radix_cache_query=False, session_id=None, session_params=None
+):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
     scheduler.model_config = SimpleNamespace(
@@ -56,11 +58,12 @@ def _handle_pd_request(mode, req):
     scheduler.sampling_params_pool = idle_sampling_params_pool()
     scheduler.init_request_retirer()
     recv_req = MagicMock(
-        session_params=None,
-        session_id=None,
+        session_params=session_params,
+        session_id=session_id,
         input_embeds=None,
         bootstrap_port=1,
         bootstrap_room=9,
+        skip_radix_cache_query=skip_radix_cache_query,
     )
     req.exit_via = req.send_via = req.kv.retraction_backup = None
     req.kv.holds_kv = req.kv.holds_mamba = False
@@ -78,6 +81,37 @@ def _handle_pd_request(mode, req):
 
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
+    def test_skip_radix_cache_query_rejects_pd_and_sessions_before_cache_access(self):
+        enter_scope(self, published_topology())
+        cases = (
+            (DisaggregationMode.PREFILL, None, None, "disaggregated"),
+            (DisaggregationMode.DECODE, None, None, "disaggregated"),
+            (DisaggregationMode.NULL, "radix-session", None, "sessions"),
+            (
+                DisaggregationMode.NULL,
+                None,
+                SimpleNamespace(id="legacy-session"),
+                "sessions",
+            ),
+        )
+        for mode, session_id, session_params, message in cases:
+            with self.subTest(mode=mode, session_id=session_id):
+                req = MagicMock(return_sampling_mask=False, return_logprob=False)
+                abort, add_to_queue, _ = _handle_pd_request(
+                    mode,
+                    req,
+                    skip_radix_cache_query=True,
+                    session_id=session_id,
+                    session_params=session_params,
+                )
+                abort.assert_called_once()
+                self.assertIn(message, abort.call_args.args[1])
+                self.assertEqual(
+                    abort.call_args.kwargs["status_code"],
+                    HTTPStatus.BAD_REQUEST,
+                )
+                add_to_queue.assert_not_called()
+
     def test_disabled_pd_masks_return_bad_request_before_admission(self):
         """Neither PD role may queue mask requests without metadata buffers."""
         enter_scope(self, published_topology())

@@ -1,5 +1,7 @@
 import unittest
 
+import requests
+
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -15,9 +17,9 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=74, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=55, suite="base-b-test-1-gpu-small-amd")
-register_cpu_ci(est_time=113, suite="extra-test-cpu-intel")
+register_cuda_ci(est_time=80, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=61, suite="base-b-test-1-gpu-small-amd")
+register_cpu_ci(est_time=119, suite="extra-test-cpu-intel")
 
 MODEL = DEFAULT_SMALL_MODEL_NAME_FOR_TEST
 
@@ -47,6 +49,36 @@ class TestRadixCacheHit(CustomTestCase):
             request_length=289,
             output_length=367,
         )
+
+    def test_per_request_query_bypass_still_writes_back(self):
+        prompt = "A cache bypass request must recompute this prefix. " * 32
+
+        def generate(skip_query):
+            response = requests.post(
+                self.base_url + "/generate",
+                json={
+                    "text": prompt,
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": 1,
+                    },
+                    "skip_radix_cache_query": skip_query,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        bypass = generate(True)
+        self.assertEqual(bypass["meta_info"]["cached_tokens"], 0)
+
+        # The bypass affects reads only: its normal final insertion warms the
+        # prefix for the next request.
+        warm = generate(False)
+        self.assertGreater(warm["meta_info"]["cached_tokens"], 0)
+
+        # A warm shared prefix is still ignored by another bypass request.
+        bypass_again = generate(True)
+        self.assertEqual(bypass_again["meta_info"]["cached_tokens"], 0)
 
 
 if __name__ == "__main__":

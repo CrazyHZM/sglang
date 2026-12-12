@@ -3822,6 +3822,30 @@ class Scheduler(
             recv_req.session_id is not None and self.enable_session_radix_cache
         )
 
+        skip_radix_cache_query_error = None
+        if recv_req.skip_radix_cache_query is True:
+            if recv_req.session_id is not None or recv_req.session_params is not None:
+                skip_radix_cache_query_error = (
+                    "skip_radix_cache_query is not supported with sessions."
+                )
+            elif self.disaggregation_mode != DisaggregationMode.NULL:
+                skip_radix_cache_query_error = "skip_radix_cache_query is not supported with disaggregated serving."
+
+        if skip_radix_cache_query_error is not None:
+            req = self._create_generation_req(
+                recv_req,
+                recv_req.rid,
+                recv_req.input_text,
+                recv_req.input_ids,
+                recv_req.sampling_params,
+                vocab_size=self.model_config.token_id_vocab_size,
+                http_worker_ipc=recv_req.http_worker_ipc,
+                filler_seed=recv_req.filler_seed,
+            )
+            req.tokenizer = self.tokenizer
+            self._reject_bad_request(req, skip_radix_cache_query_error)
+            return
+
         if session_id is None or radix_native_session:
             # Normal non-session request, or a radix-native session request
             if recv_req.input_embeds is not None:
@@ -3881,6 +3905,7 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            req.skip_radix_cache_query = recv_req.skip_radix_cache_query
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4271,7 +4296,11 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-        if self._uses_pp_linker_boundary():
+        if req.skip_radix_cache_query:
+            # Root initialization bypasses device, HiCache and Linker reads. Normal
+            # checkpoints/final insertion still publish this request's KV.
+            req.init_next_round_input(self.tree_cache, cow_mamba=False)
+        elif self._uses_pp_linker_boundary():
             if self._bind_pp_linker_arrival(req, recv_req, batch_ingress=batch_ingress):
                 return
         else:
@@ -4330,7 +4359,8 @@ class Scheduler(
             return False
         sampling = recv_req.sampling_params
         return not (
-            is_health_check_generate_req(recv_req)
+            recv_req.skip_radix_cache_query is True
+            or is_health_check_generate_req(recv_req)
             or recv_req.session_params is not None
             or recv_req.session_id is not None
             or recv_req.mm_inputs is not None
@@ -4393,6 +4423,8 @@ class Scheduler(
             self.handle_generate_request(tokenized_req)
 
     def _prefetch_kvcache(self, req: Req, storage_hit_end: Optional[int] = None):
+        if req.skip_radix_cache_query:
+            return
         if (
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None

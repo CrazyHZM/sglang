@@ -414,6 +414,7 @@ class CompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    skip_radix_cache_query: Union[List[StrictBool], StrictBool] = False
     # Priority for the request
     priority: Optional[int] = None
 
@@ -1168,6 +1169,7 @@ class ChatCompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    skip_radix_cache_query: Union[List[StrictBool], StrictBool] = False
     # Priority for the request
     priority: Optional[int] = None
 

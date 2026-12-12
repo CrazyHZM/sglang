@@ -11,7 +11,11 @@ import numpy as np
 import torch
 from pydantic import TypeAdapter, ValidationError
 
-from sglang.srt.entrypoints.openai.protocol import OPENAI_MAX_N
+from sglang.srt.entrypoints.openai.protocol import (
+    OPENAI_MAX_N,
+    ChatCompletionRequest,
+    CompletionRequest,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.io_struct import (
@@ -239,6 +243,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         self.assertTrue(
             torch.equal(item.feature, torch.tensor([[1.0, 2.0]], device="cpu"))
         )
+
         self.assertTrue(
             torch.equal(
                 item.model_specific_data["image_grid_thw"],
@@ -261,6 +266,25 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         self.assertTrue(
             torch.equal(decoded.mm_inputs.token_type_ids, torch.tensor([0, 0]))
         )
+
+    def test_skip_radix_cache_query_round_trip(self):
+        decoded = self._round_trip(
+            TokenizedGenerateReqInput(
+                input_text="",
+                input_ids=array("q", [1, 2]),
+                input_embeds=None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(),
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                skip_radix_cache_query=True,
+            )
+        )
+        self.assertTrue(decoded.skip_radix_cache_query)
 
     def test_dynamic_model_specific_attribute_round_trip(self):
         mm_inputs = self._make_mm_inputs()
@@ -504,6 +528,45 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         next_req = GenerateReqInput(text="World", sampling_params=params)
         next_req.normalize_batch_and_arguments()
         self.assertEqual(next_req.sampling_params["max_new_tokens"], 20)
+
+    def test_skip_radix_cache_query_normalizes_per_request(self):
+        req = GenerateReqInput(
+            text=["one", "two"],
+            sampling_params=[{}, {}],
+            skip_radix_cache_query=[True, False],
+        )
+        req.normalize_batch_and_arguments()
+
+        self.assertTrue(req[0].skip_radix_cache_query)
+        self.assertFalse(req[1].skip_radix_cache_query)
+
+    def test_skip_radix_cache_query_rejects_invalid_shapes(self):
+        invalid_values = ([True], [True, 1], "true")
+        for value in invalid_values:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                req = GenerateReqInput(
+                    text=["one", "two"],
+                    sampling_params=[{}, {}],
+                    skip_radix_cache_query=value,
+                )
+                req.normalize_batch_and_arguments()
+
+    def test_openai_skip_radix_cache_query_is_strict_boolean(self):
+        valid_cases = (
+            (CompletionRequest, {"prompt": "hello"}),
+            (ChatCompletionRequest, {"messages": []}),
+        )
+        for request_type, required in valid_cases:
+            for value in (True, False, [True, False]):
+                with self.subTest(request_type=request_type.__name__, value=value):
+                    request = request_type(**required, skip_radix_cache_query=value)
+                    self.assertEqual(request.skip_radix_cache_query, value)
+            for value in (1, 0, "true", [True, 1]):
+                with (
+                    self.subTest(request_type=request_type.__name__, value=value),
+                    self.assertRaises(ValidationError),
+                ):
+                    request_type(**required, skip_radix_cache_query=value)
 
     def test_single_prompt_parallel_samples_preserve_caller_budget(self):
         """Fan-out from one prompt must not share mutable completion budgets."""
